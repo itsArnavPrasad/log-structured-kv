@@ -1,0 +1,7 @@
+phases_logs/
+theory.md
+*.sst
+*.wal
+MANIFEST
+CURRENT
+/tmp/
