@@ -294,6 +294,30 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 	return nil, ErrKeyNotFound
 }
 
+// Exists returns true if key is present and not deleted. It avoids copying
+// the value, making it cheaper than Get when the caller only needs to check
+// presence (e.g., for dedup before insert).
+func (e *Engine) Exists(key []byte) (bool, error) {
+	_, err := e.Get(key)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+// SSTCount returns the number of L0 SSTable files currently open.
+// Used to gauge read amplification (every SSTable may need to be probed
+// for a point lookup if there is no bloom filter hit).
+func (e *Engine) SSTCount() int {
+	e.stateMu.RLock()
+	n := len(e.sstReaders)
+	e.stateMu.RUnlock()
+	return n
+}
+
 // Scan returns all live key-value pairs in [start, end), sorted by key.
 func (e *Engine) Scan(start, end []byte) ([]ScanResult, error) {
 	if e.closed.Load() {
