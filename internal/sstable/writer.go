@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/arnavprasad/kvstore/internal/bloom"
 	"github.com/arnavprasad/kvstore/internal/encoding"
 )
 
@@ -23,23 +24,43 @@ type Writer struct {
 	bw         *bufio.Writer
 	block      *BlockWriter
 	blockFirst []byte // first key of the current (unflushed) block
+	bloomFilter *bloom.Filter
 	index      []IndexEntry
 	offset     int64
 
+	bitsPerKey int
 	seqMax     uint64
 	numEntries int64
 }
 
-// NewWriter creates an SSTable writer at path.
+// WriterOptions configures an SSTable writer.
+type WriterOptions struct {
+	// BloomBitsPerKey controls the bloom filter density.
+	// 0 disables the bloom filter.
+	BloomBitsPerKey int
+}
+
+// DefaultWriterOptions returns writer options with a 10-bit-per-key bloom filter.
+func DefaultWriterOptions() WriterOptions {
+	return WriterOptions{BloomBitsPerKey: 10}
+}
+
+// NewWriter creates an SSTable writer at path with default options (10 bits/key bloom filter).
 func NewWriter(path string) (*Writer, error) {
+	return NewWriterWithOptions(path, DefaultWriterOptions())
+}
+
+// NewWriterWithOptions creates an SSTable writer at path.
+func NewWriterWithOptions(path string, opts WriterOptions) (*Writer, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("sstable.Writer: create %s: %w", path, err)
 	}
 	return &Writer{
-		f:     f,
-		bw:    bufio.NewWriterSize(f, 64*1024),
-		block: &BlockWriter{},
+		f:          f,
+		bw:         bufio.NewWriterSize(f, 64*1024),
+		block:      &BlockWriter{},
+		bitsPerKey: opts.BloomBitsPerKey,
 	}, nil
 }
 
@@ -53,6 +74,16 @@ func (w *Writer) Add(key, value []byte, seqNo uint64, recType encoding.RecordTyp
 	w.numEntries++
 	if seqNo > w.seqMax {
 		w.seqMax = seqNo
+	}
+	// Lazily initialize the bloom filter on the first Add once we know n.
+	// We grow by reallocating only when needed; for simplicity use a fixed-size
+	// filter pre-allocated with a generous capacity. In Phase 4+ compaction
+	// knows the exact count upfront and can pass it via WriterOptions.
+	if w.bitsPerKey > 0 && w.bloomFilter == nil {
+		w.bloomFilter = bloom.New(0, w.bitsPerKey) // will resize on demand
+	}
+	if w.bloomFilter != nil {
+		w.bloomFilter.Add(key)
 	}
 	if w.block.Size() >= BlockTargetSize {
 		return w.flushCurrentBlock()
@@ -76,14 +107,28 @@ func (w *Writer) flushCurrentBlock() error {
 	return err
 }
 
-// Finish seals the SSTable: flushes the last data block, writes the
-// sparse index, writes the footer, then closes the file.
+// Finish seals the SSTable: flushes the last data block, writes the bloom
+// filter, writes the sparse index, writes the footer, then closes the file.
 //
 // The footer CRC guarantees that a crashed partial write of the footer is
 // detected on the next open — the SSTable is treated as corrupt and excluded.
 func (w *Writer) Finish() error {
 	if err := w.flushCurrentBlock(); err != nil {
 		return err
+	}
+
+	// Bloom filter (written before the sparse index)
+	bloomOffset := int64(0)
+	bloomSize := int64(0)
+	if w.bloomFilter != nil {
+		bloomOffset = w.offset
+		bloomData := w.bloomFilter.Encode()
+		n, err := w.bw.Write(bloomData)
+		if err != nil {
+			return err
+		}
+		bloomSize = int64(n)
+		w.offset += bloomSize
 	}
 
 	// Sparse index
@@ -99,8 +144,8 @@ func (w *Writer) Finish() error {
 	footer := Footer{
 		IndexOffset: indexOffset,
 		IndexSize:   int64(n),
-		BloomOffset: 0, // populated in Phase 3
-		BloomSize:   0,
+		BloomOffset: bloomOffset,
+		BloomSize:   bloomSize,
 		NumEntries:  w.numEntries,
 		Magic:       sstableMagic,
 	}
