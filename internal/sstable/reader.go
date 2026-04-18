@@ -6,22 +6,32 @@ import (
 	"io"
 	"os"
 
+	"github.com/arnavprasad/kvstore/internal/bloom"
 	"github.com/arnavprasad/kvstore/internal/encoding"
 )
 
 // Reader opens an existing SSTable for point lookups and sequential iteration.
 //
-// On open, it reads the footer and sparse index into memory (~index entries × key_size).
+// On open, it reads the footer, bloom filter, and sparse index into memory.
 // Data blocks are read on demand (seek to block offset, read block_size bytes).
-// Bloom filter lookups (Phase 3) will bypass even the index seek for missing keys.
+//
+// Read path for a point lookup:
+//  1. Check bloom filter — if "definitely no", return ErrNotFound immediately
+//     without any disk I/O beyond the initial open. This is the key optimization:
+//     for missing keys, we skip the entire SSTable.
+//  2. Binary search the sparse index to find the candidate block.
+//  3. Seek to block offset, read block_size bytes.
+//  4. Verify block CRC, scan entries for key.
 type Reader struct {
 	f      *os.File
 	footer Footer
-	index  []IndexEntry // sparse index: kept in memory
+	bf     *bloom.Filter // nil if this SSTable has no bloom filter
+	index  []IndexEntry  // sparse index: kept in memory
 	path   string
 }
 
-// OpenReader opens the SSTable at path, loads the footer and sparse index.
+// OpenReader opens the SSTable at path, loads the footer, bloom filter, and
+// sparse index.
 func OpenReader(path string) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -55,7 +65,20 @@ func (r *Reader) init() error {
 	}
 	r.footer = footer
 
-	// 2. Load the sparse index into memory.
+	// 2. Load bloom filter (if present).
+	if footer.BloomSize > 0 {
+		bloomBuf := make([]byte, footer.BloomSize)
+		if _, err := r.f.ReadAt(bloomBuf, footer.BloomOffset); err != nil {
+			return fmt.Errorf("sstable: read bloom filter: %w", err)
+		}
+		bf, err := bloom.Decode(bloomBuf)
+		if err != nil {
+			return fmt.Errorf("sstable: decode bloom filter: %w", err)
+		}
+		r.bf = bf
+	}
+
+	// 3. Load the sparse index into memory.
 	indexBuf := make([]byte, footer.IndexSize)
 	if _, err := r.f.ReadAt(indexBuf, footer.IndexOffset); err != nil {
 		return fmt.Errorf("sstable: read index: %w", err)
@@ -71,12 +94,15 @@ func (r *Reader) init() error {
 // Get returns the value for key, or (nil, ErrNotFound) if absent.
 //
 // Read path:
-//  1. [Phase 3] Check bloom filter — if "definitely no", return ErrNotFound immediately.
+//  1. Check bloom filter — if "definitely no", return ErrNotFound immediately.
 //  2. Binary search the sparse index to find the candidate block.
 //  3. Seek to block offset, read block_size bytes.
 //  4. Verify block CRC, scan entries for key.
 func (r *Reader) Get(key []byte) ([]byte, encoding.RecordType, error) {
-	// Phase 3: bloom filter check will go here.
+	// Fast path: bloom filter says this key is definitely absent.
+	if r.bf != nil && !r.bf.MayContain(key) {
+		return nil, 0, ErrNotFound
+	}
 
 	blockIdx := r.indexSearch(key)
 	if blockIdx < 0 {
@@ -102,6 +128,9 @@ func (r *Reader) Get(key []byte) ([]byte, encoding.RecordType, error) {
 	}
 	return nil, 0, ErrNotFound
 }
+
+// HasBloom returns true if this SSTable has a bloom filter loaded.
+func (r *Reader) HasBloom() bool { return r.bf != nil }
 
 // indexSearch does a binary search on the sparse index to find the block
 // whose key range contains key. Returns -1 if key is before all blocks.

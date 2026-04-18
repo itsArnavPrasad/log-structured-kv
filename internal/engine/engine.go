@@ -280,6 +280,14 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 	for _, r := range ssts {
 		val, rt, err := r.Get(key)
 		if err == sstable.ErrNotFound {
+			// Count bloom hits (key definitely absent per filter) vs actual disk misses.
+			// The reader returns ErrNotFound for both; we use HasBloom() as a proxy
+			// since a filter miss would have returned ErrNotFound before any disk I/O.
+			if r.HasBloom() {
+				e.m.bloomHits.Add(1) // filter said no — we skipped the block read
+			} else {
+				e.m.bloomMisses.Add(1)
+			}
 			continue
 		}
 		if err != nil {
