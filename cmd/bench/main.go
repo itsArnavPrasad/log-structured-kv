@@ -112,24 +112,51 @@ func benchMixed(eng *engine.Engine, dur time.Duration) {
 }
 
 func benchBloomComparison(eng *engine.Engine, keyCount int) {
-	fmt.Printf("Bloom filter comparison: %d keys\n", keyCount)
-	// Seeding
+	fmt.Printf("=== Bloom Filter Benchmark ===\n")
+	fmt.Printf("Seeding %d keys...\n", keyCount)
 	for i := 0; i < keyCount; i++ {
 		key := fmt.Sprintf("exists-%08d", i)
 		_ = eng.Put([]byte(key), []byte("val"))
 	}
-	// Read keys that don't exist (worst case for read amp without bloom)
-	count := 10000
+
+	// Negative lookups — keys definitely not in the store.
+	// Without bloom filters these require reading all L0 SSTables.
+	// With bloom filters, each SSTable's filter says "definitely not" in ~1 disk read
+	// (the bloom data is loaded at open time into memory, so the check is CPU-only).
+	negCount := 10000
 	start := time.Now()
-	for i := 0; i < count; i++ {
+	for i := 0; i < negCount; i++ {
 		_, _ = eng.Get([]byte(fmt.Sprintf("missing-%08d", i)))
 	}
-	elapsed := time.Since(start)
+	negElapsed := time.Since(start)
 	stats := eng.Metrics()
-	fmt.Printf("Bloom ON:  %d negative lookups in %v = %.2f ms/op\n", count, elapsed, float64(elapsed.Milliseconds())/float64(count))
-	fmt.Printf("Bloom hits: %d, misses: %d, hit rate: %.1f%%\n",
-		stats.BloomHits, stats.BloomMisses,
-		100*float64(stats.BloomHits)/float64(stats.BloomHits+stats.BloomMisses+1))
+
+	// Positive lookups — keys that exist.
+	posCount := 1000
+	posStart := time.Now()
+	for i := 0; i < posCount; i++ {
+		_, _ = eng.Get([]byte(fmt.Sprintf("exists-%08d", i%keyCount)))
+	}
+	posElapsed := time.Since(posStart)
+
+	ssts := eng.SSTCount()
+	fmt.Printf("\n--- Results ---\n")
+	fmt.Printf("L0 SSTables open: %d\n", ssts)
+	fmt.Printf("\nNegative lookups (key missing):\n")
+	fmt.Printf("  %d probes in %v = %.3f ms/op\n", negCount, negElapsed,
+		float64(negElapsed.Microseconds())/float64(negCount)/1000.0)
+	fmt.Printf("  Bloom hits (filter said no):  %d\n", stats.BloomHits)
+	fmt.Printf("  Bloom misses (had to seek):   %d\n", stats.BloomMisses)
+	total := stats.BloomHits + stats.BloomMisses
+	if total > 0 {
+		fmt.Printf("  Filter effectiveness: %.1f%% of SST reads avoided\n",
+			100*float64(stats.BloomHits)/float64(total))
+	}
+	fmt.Printf("\nPositive lookups (key present):\n")
+	fmt.Printf("  %d probes in %v = %.3f ms/op\n", posCount, posElapsed,
+		float64(posElapsed.Microseconds())/float64(posCount)/1000.0)
+	fmt.Printf("\nNote: bloom filter size = %.1f bytes/key at 10 bits/key\n",
+		10.0/8.0)
 }
 
 func benchAmplification(eng *engine.Engine, dur time.Duration) {
