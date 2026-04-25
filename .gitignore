@@ -3,5 +3,6 @@ theory.md
 *.sst
 *.wal
 MANIFEST
+!internal/manifest/
 CURRENT
 /tmp/
