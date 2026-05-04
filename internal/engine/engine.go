@@ -1,5 +1,5 @@
-// Package engine ties together the WAL, memtable, and SSTables into a durable
-// key-value store implementing the LSM-tree design.
+// Package engine ties together the WAL, memtable, SSTables, and compaction
+// into a durable key-value store implementing the LSM-tree design.
 //
 // Concurrency model:
 //
@@ -7,29 +7,29 @@
 //	and memtable. This eliminates WAL ordering races without complex locking.
 //
 //	Many readers — GETs acquire stateMu.RLock (shared), which protects only the
-//	pointer to the active memtable and SSTable list — not the data itself. Multiple
-//	GETs truly run in parallel; the skiplist and SSTable readers are lock-free for
-//	concurrent reads.
+//	pointers to the active memtable and SSTable list — not the data itself.
+//	Multiple GETs truly run in parallel.
 //
 //	Background flush — when the active memtable exceeds opts.MemtableSize, the
 //	engine freezes it and flushes it to an SSTable on a background goroutine.
-//	Only the pointer swap (swap in a new active memtable, append to the frozen list)
-//	requires a write lock — the actual disk I/O runs lock-free.
+//
+//	Background compaction — after each flush, if the number of L0 SSTables
+//	exceeds L0CompactThreshold, the compactor merges them into fewer, larger files.
+//	Only the SSTable pointer swap requires stateMu.Lock; the actual I/O is lock-free.
 package engine
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/arnavprasad/kvstore/internal/compaction"
 	"github.com/arnavprasad/kvstore/internal/encoding"
+	"github.com/arnavprasad/kvstore/internal/manifest"
 	"github.com/arnavprasad/kvstore/internal/memtable"
 	"github.com/arnavprasad/kvstore/internal/sstable"
 	"github.com/arnavprasad/kvstore/internal/wal"
@@ -49,9 +49,10 @@ type Engine struct {
 	opts Options
 
 	writeMu sync.Mutex   // serializes WAL writes + memtable inserts (single writer)
-	stateMu sync.RWMutex // protects mem, frozenMems, and sstReaders pointers
+	stateMu sync.RWMutex // protects mem, frozenMems, and sstReaders
 
 	walFile    *wal.WAL
+	man        *manifest.Manifest
 	mem        *memtable.Memtable   // active (writable) memtable
 	frozenMems []*memtable.Memtable // frozen memtables awaiting SSTable flush
 	sstReaders []*sstable.Reader    // open SSTable readers, newest first
@@ -59,9 +60,10 @@ type Engine struct {
 	nextSeq    atomic.Uint64 // monotonically increasing write sequence number
 	nextSSTSeq atomic.Uint64 // monotonically increasing SSTable file sequence
 
-	flushCh chan struct{} // signals background flusher
-	closeCh chan struct{}
-	closeWg sync.WaitGroup
+	flushCh   chan struct{} // signals background flusher
+	compactCh chan struct{} // signals background compactor
+	closeCh   chan struct{}
+	closeWg   sync.WaitGroup
 
 	m      liveMetrics
 	closed atomic.Bool
@@ -77,14 +79,23 @@ func Open(opts Options) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		opts:    opts,
-		flushCh: make(chan struct{}, 1),
-		closeCh: make(chan struct{}),
+		opts:      opts,
+		flushCh:   make(chan struct{}, 1),
+		compactCh: make(chan struct{}, 1),
+		closeCh:   make(chan struct{}),
 	}
 	eng.mem = memtable.New(0)
 
-	// Load previously flushed SSTables (Phase 2: read sst_list.txt).
-	if err := eng.loadSSTs(); err != nil {
+	// Open or create the MANIFEST.
+	manPath := filepath.Join(opts.Dir, "MANIFEST")
+	man, err := manifest.Open(manPath)
+	if err != nil {
+		return nil, fmt.Errorf("engine: open MANIFEST: %w", err)
+	}
+	eng.man = man
+
+	// Load previously flushed SSTables from MANIFEST.
+	if err := eng.loadSSTs(manPath); err != nil {
 		return nil, fmt.Errorf("engine: load SSTables: %w", err)
 	}
 
@@ -102,65 +113,54 @@ func Open(opts Options) (*Engine, error) {
 	}
 	eng.walFile = w
 
-	// Start background flusher goroutine.
-	eng.closeWg.Add(1)
+	// Start background goroutines.
+	eng.closeWg.Add(2)
 	go eng.flusher()
+	go eng.compactor()
 
 	return eng, nil
 }
 
-// loadSSTs reads the SSTable list file and opens readers for each file.
-func (e *Engine) loadSSTs() error {
-	listPath := filepath.Join(e.opts.Dir, "sst_list.txt")
-	f, err := os.Open(listPath)
+// loadSSTs reads the MANIFEST and opens readers for each live SSTable.
+func (e *Engine) loadSSTs(manPath string) error {
+	live, err := manifest.LiveSet(manPath)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
-	var paths []string
-	scanner := bufio.NewScanner(f)
 	maxSeq := uint64(0)
-	for scanner.Scan() {
-		p := strings.TrimSpace(scanner.Text())
-		if p != "" {
-			paths = append(paths, p)
-			// Parse sequence number from filename: {dir}/sst/{seq:06d}.sst
-			var seq uint64
-			fmt.Sscanf(filepath.Base(p), "%d.sst", &seq)
-			if seq > maxSeq {
-				maxSeq = seq
+	readers := make([]*sstable.Reader, 0, len(live))
+	for path, _ := range live {
+		r, err := sstable.OpenReader(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // orphaned MANIFEST entry from a crash mid-compaction
 			}
+			return err
+		}
+		readers = append(readers, r)
+
+		var seq uint64
+		fmt.Sscanf(filepath.Base(path), "%d.sst", &seq)
+		if seq > maxSeq {
+			maxSeq = seq
 		}
 	}
 	e.nextSSTSeq.Store(maxSeq + 1)
 
-	// Open readers newest-first (last path in list = newest).
-	readers := make([]*sstable.Reader, 0, len(paths))
-	for i := len(paths) - 1; i >= 0; i-- {
-		r, err := sstable.OpenReader(paths[i])
-		if err != nil {
-			return err
+	// Sort newest-first (highest sequence number first) for correct read ordering.
+	for i := 0; i < len(readers)-1; i++ {
+		for j := i + 1; j < len(readers); j++ {
+			if readers[j].Path() > readers[i].Path() {
+				readers[i], readers[j] = readers[j], readers[i]
+			}
 		}
-		readers = append(readers, r)
 	}
 	e.sstReaders = readers
 	return nil
-}
-
-// appendSST adds path to the persistent SSTable list file.
-func (e *Engine) appendSST(path string) error {
-	listPath := filepath.Join(e.opts.Dir, "sst_list.txt")
-	f, err := os.OpenFile(listPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = fmt.Fprintln(f, path)
-	return err
 }
 
 // replayWAL reconstructs the memtable from the WAL file.
@@ -180,7 +180,7 @@ func (e *Engine) replayWAL(path string) (maxSeq uint64, err error) {
 			break
 		}
 		if errors.Is(err, wal.ErrTornWrite) {
-			break // un-acked write at tail; stop replay here
+			break
 		}
 		if err != nil {
 			return 0, err
@@ -276,15 +276,18 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		}
 	}
 
-	// 3. SSTables (newest-first)
+	// 3. SSTables — size-tiered compaction allows key-range overlap between
+	// SSTables, so we must check all of them and return the entry with the
+	// highest sequence number (newest write wins).
+	var bestVal []byte
+	var bestType encoding.RecordType
+	var bestSeq uint64
+	found := false
 	for _, r := range ssts {
-		val, rt, err := r.Get(key)
+		val, seq, rt, err := r.GetWithSeq(key)
 		if err == sstable.ErrNotFound {
-			// Count bloom hits (key definitely absent per filter) vs actual disk misses.
-			// The reader returns ErrNotFound for both; we use HasBloom() as a proxy
-			// since a filter miss would have returned ErrNotFound before any disk I/O.
 			if r.HasBloom() {
-				e.m.bloomHits.Add(1) // filter said no — we skipped the block read
+				e.m.bloomHits.Add(1)
 			} else {
 				e.m.bloomMisses.Add(1)
 			}
@@ -293,18 +296,24 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if rt == encoding.RecordDelete {
+		if !found || seq > bestSeq {
+			bestSeq = seq
+			bestVal = val
+			bestType = rt
+			found = true
+		}
+	}
+	if found {
+		if bestType == encoding.RecordDelete {
 			return nil, ErrKeyNotFound
 		}
-		return val, nil
+		return bestVal, nil
 	}
 
 	return nil, ErrKeyNotFound
 }
 
-// Exists returns true if key is present and not deleted. It avoids copying
-// the value, making it cheaper than Get when the caller only needs to check
-// presence (e.g., for dedup before insert).
+// Exists returns true if key is present and not deleted.
 func (e *Engine) Exists(key []byte) (bool, error) {
 	_, err := e.Get(key)
 	if err == nil {
@@ -317,8 +326,6 @@ func (e *Engine) Exists(key []byte) (bool, error) {
 }
 
 // SSTCount returns the number of L0 SSTable files currently open.
-// Used to gauge read amplification (every SSTable may need to be probed
-// for a point lookup if there is no bloom filter hit).
 func (e *Engine) SSTCount() int {
 	e.stateMu.RLock()
 	n := len(e.sstReaders)
@@ -336,7 +343,7 @@ func (e *Engine) Scan(start, end []byte) ([]ScanResult, error) {
 	mem := e.mem
 	e.stateMu.RUnlock()
 
-	// Phase 1/2: scan only active memtable (Phase 5 adds proper merge iterator)
+	// Phase 2/4: scan only active memtable (Phase 5 adds proper merge iterator)
 	var results []ScanResult
 	it := mem.NewIterator(start)
 	for ; it.Valid(); it.Next() {
@@ -372,15 +379,16 @@ func (e *Engine) flusher() {
 		select {
 		case <-e.flushCh:
 			e.doFlush()
+			// After a flush, check if compaction is needed.
+			e.maybeScheduleCompaction()
 		case <-e.closeCh:
 			return
 		}
 	}
 }
 
-// doFlush freezes the active memtable, writes it to an SSTable, then swaps it in.
+// doFlush freezes the active memtable and writes it to an SSTable.
 func (e *Engine) doFlush() {
-	// Freeze the active memtable under the write lock so no new writes land on it.
 	e.writeMu.Lock()
 	toFlush := e.mem
 	newMem := memtable.New(toFlush.SeqID() + 1)
@@ -392,7 +400,6 @@ func (e *Engine) doFlush() {
 	e.stateMu.Unlock()
 	e.writeMu.Unlock()
 
-	// Write the frozen memtable to an SSTable — lock-free.
 	seq := e.nextSSTSeq.Add(1) - 1
 	sstPath := filepath.Join(e.opts.Dir, "sst", fmt.Sprintf("%06d.sst", seq))
 
@@ -410,19 +417,19 @@ func (e *Engine) doFlush() {
 	}
 	e.m.ssTableBytesWritten.Add(w.BytesWritten())
 
-	// Open a reader for the new SSTable.
 	r, err := sstable.OpenReader(sstPath)
 	if err != nil {
 		return
 	}
 
-	// Persist the SSTable path.
-	_ = e.appendSST(sstPath)
+	// Record in MANIFEST before making the SSTable visible to readers.
+	if err := e.man.Append(manifest.Event{Type: manifest.EventAdd, Level: 0, Path: sstPath}); err != nil {
+		_ = r.Close()
+		return
+	}
 
-	// Swap: add the new SSTable reader (newest-first), remove frozen memtable.
 	e.stateMu.Lock()
 	e.sstReaders = append([]*sstable.Reader{r}, e.sstReaders...)
-	// Remove toFlush from frozenMems
 	newFrozen := make([]*memtable.Memtable, 0, len(e.frozenMems))
 	for _, m := range e.frozenMems {
 		if m != toFlush {
@@ -436,8 +443,109 @@ func (e *Engine) doFlush() {
 	e.m.memtableFlushes.Add(1)
 }
 
-// Compact triggers manual compaction. No-op until Phase 4.
-func (e *Engine) Compact() error { return nil }
+// maybeScheduleCompaction signals the compactor if L0 SSTable count is high.
+func (e *Engine) maybeScheduleCompaction() {
+	e.stateMu.RLock()
+	count := len(e.sstReaders)
+	e.stateMu.RUnlock()
+	if count >= e.opts.L0CompactThreshold {
+		select {
+		case e.compactCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// compactor is the background goroutine that runs size-tiered compaction.
+func (e *Engine) compactor() {
+	defer e.closeWg.Done()
+	for {
+		select {
+		case <-e.compactCh:
+			_ = e.doCompaction()
+		case <-e.closeCh:
+			return
+		}
+	}
+}
+
+// doCompaction runs one round of size-tiered compaction.
+func (e *Engine) doCompaction() error {
+	e.stateMu.RLock()
+	ssts := make([]*sstable.Reader, len(e.sstReaders))
+	copy(ssts, e.sstReaders)
+	e.stateMu.RUnlock()
+
+	paths := make([]string, len(ssts))
+	for i, r := range ssts {
+		paths[i] = r.Path()
+	}
+
+	opts := compaction.DefaultTieredOptions()
+	opts.MinMergeCount = e.opts.L0CompactThreshold
+
+	plan, err := compaction.SelectTieredCompaction(paths, opts)
+	if err != nil || plan == nil {
+		return err
+	}
+
+	seq := e.nextSSTSeq.Add(1) - 1
+	outputPath := filepath.Join(e.opts.Dir, "sst", fmt.Sprintf("%06d.sst", seq))
+
+	outPath, err := compaction.RunTieredCompaction(plan, filepath.Join(e.opts.Dir, "sst"), seq, e.man)
+	if err != nil {
+		return err
+	}
+	_ = outputPath // used above
+
+	// Open reader for the new compacted SSTable.
+	newReader, err := sstable.OpenReader(outPath)
+	if err != nil {
+		return err
+	}
+
+	// Swap the compacted SSTables out for the new one.
+	// Insert the compacted output at the position of the first (newest) compacted
+	// SSTable — not at the front — so that SSTables flushed DURING compaction
+	// (which have newer sequence numbers) remain in front of it.
+	compactedSet := make(map[string]bool, len(plan.Inputs))
+	for _, p := range plan.Inputs {
+		compactedSet[p] = true
+	}
+
+	e.stateMu.Lock()
+	var oldReaders []*sstable.Reader
+	newList := make([]*sstable.Reader, 0, len(e.sstReaders)-len(plan.Inputs)+1)
+	inserted := false
+	for _, r := range e.sstReaders {
+		if compactedSet[r.Path()] {
+			if !inserted {
+				newList = append(newList, newReader) // replace first compacted with merged output
+				inserted = true
+			}
+			oldReaders = append(oldReaders, r)
+		} else {
+			newList = append(newList, r)
+		}
+	}
+	if !inserted {
+		newList = append(newList, newReader)
+	}
+	e.sstReaders = newList
+	e.stateMu.Unlock()
+
+	for _, r := range oldReaders {
+		_ = r.Close()
+	}
+
+	e.m.compactionRuns.Add(1)
+	return nil
+}
+
+// Compact triggers manual compaction.
+func (e *Engine) Compact() error {
+	return e.doCompaction()
+}
 
 // Metrics returns a snapshot of engine counters.
 func (e *Engine) Metrics() Metrics { return e.m.snapshot() }
@@ -469,15 +577,11 @@ func (e *Engine) Close() error {
 	for _, r := range readers {
 		_ = r.Close()
 	}
+	if e.man != nil {
+		_ = e.man.Close()
+	}
 	if e.walFile != nil {
 		return e.walFile.Close()
 	}
 	return nil
-}
-
-// sortSSTs sorts SSTable readers by filename (sequence number) descending (newest first).
-func sortSSTs(readers []*sstable.Reader) {
-	sort.Slice(readers, func(i, j int) bool {
-		return readers[i].Path() > readers[j].Path()
-	})
 }
