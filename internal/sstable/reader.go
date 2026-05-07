@@ -99,34 +99,42 @@ func (r *Reader) init() error {
 //  3. Seek to block offset, read block_size bytes.
 //  4. Verify block CRC, scan entries for key.
 func (r *Reader) Get(key []byte) ([]byte, encoding.RecordType, error) {
+	v, _, rt, err := r.GetWithSeq(key)
+	return v, rt, err
+}
+
+// GetWithSeq is like Get but also returns the write sequence number of the
+// entry. The caller uses this to resolve conflicts when the same key appears
+// in multiple SSTables (highest seqNo wins).
+func (r *Reader) GetWithSeq(key []byte) (value []byte, seqNo uint64, recType encoding.RecordType, err error) {
 	// Fast path: bloom filter says this key is definitely absent.
 	if r.bf != nil && !r.bf.MayContain(key) {
-		return nil, 0, ErrNotFound
+		return nil, 0, 0, ErrNotFound
 	}
 
 	blockIdx := r.indexSearch(key)
 	if blockIdx < 0 {
-		return nil, 0, ErrNotFound
+		return nil, 0, 0, ErrNotFound
 	}
 
 	blk, err := r.readBlock(blockIdx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	for {
-		k, v, _, rt, ok := blk.Next()
+		k, v, seq, rt, ok := blk.Next()
 		if !ok {
 			break
 		}
 		cmp := bytes.Compare(k, key)
 		if cmp == 0 {
-			return append([]byte(nil), v...), rt, nil
+			return append([]byte(nil), v...), seq, rt, nil
 		}
 		if cmp > 0 {
-			break // passed the target key
+			break
 		}
 	}
-	return nil, 0, ErrNotFound
+	return nil, 0, 0, ErrNotFound
 }
 
 // HasBloom returns true if this SSTable has a bloom filter loaded.
